@@ -1,0 +1,132 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <SPI.h>
+#include <MFRC522.h>
+
+// WiFi Credentials
+const char* ssid     = "******";
+const char* password = "******";
+
+const char* serverURL = "http://192.168.1.12/ESP32/api/rfid_scan.php";
+
+// RC522 RFID Module Pins for ESP32
+#define RST_PIN  0   // GPIO0
+#define SS_PIN   5   // GPIO5
+
+// LED Pin
+#define LED_PIN  2   // GPIO2 - Built-in LED
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+
+String lastUID        = "";
+unsigned long lastSent = 0;
+const unsigned long DEBOUNCE_MS = 3000;  // ignore same card for 3 s
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  SPI.begin();
+  rfid.PCD_Init();
+
+  Serial.println("\n=== ESP32 RFID → PHP Login ===");
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nConnected! IP: " + WiFi.localIP().toString());
+  Serial.println("Server: " + String(serverURL));
+  Serial.println("Ready — tap a card.\n");
+
+  // Three blinks = ready
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(LED_PIN, HIGH); delay(150);
+    digitalWrite(LED_PIN, LOW);  delay(150);
+  }
+}
+
+String readUID() {
+  if (!rfid.PICC_IsNewCardPresent())  return "";
+  if (!rfid.PICC_ReadCardSerial())    return "";
+
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) uid += "0";
+    uid += String(rfid.uid.uidByte[i], HEX);
+    if (i < rfid.uid.size - 1) uid += " ";
+  }
+  uid.toUpperCase();
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+  return uid;
+}
+
+void ledGranted() {
+  digitalWrite(LED_PIN, HIGH);
+  delay(2000);
+  digitalWrite(LED_PIN, LOW);
+}
+
+void ledDenied() {
+  for (int i = 0; i < 5; i++) {
+    digitalWrite(LED_PIN, HIGH); delay(100);
+    digitalWrite(LED_PIN, LOW);  delay(100);
+  }
+}
+
+void postUID(const String& uid) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi disconnected — skipping POST");
+    return;
+  }
+
+  HTTPClient http;
+  http.begin(serverURL);
+  http.addHeader("Content-Type", "application/json");
+
+  String body = "{\"uid\":\"" + uid + "\"}";
+  int code = http.POST(body);
+
+  Serial.print("POST " + uid + " → HTTP ");
+  Serial.println(code);
+
+  if (code > 0) {
+    String response = http.getString();
+    Serial.println("Response: " + response);
+
+    if (response.indexOf("\"granted\"") >= 0) {
+      Serial.println("ACCESS GRANTED");
+      ledGranted();
+    } else {
+      Serial.println("ACCESS DENIED");
+      ledDenied();
+    }
+  } else {
+    Serial.println("HTTP error: " + http.errorToString(code));
+    ledDenied();
+  }
+
+  http.end();
+}
+
+void loop() {
+  String uid = readUID();
+
+  if (uid != "") {
+    unsigned long now = millis();
+    bool sameCard     = (uid == lastUID) && ((now - lastSent) < DEBOUNCE_MS);
+
+    if (!sameCard) {
+      lastUID  = uid;
+      lastSent = now;
+      Serial.println("Card: " + uid);
+      postUID(uid);
+    }
+  }
+}
